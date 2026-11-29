@@ -3,6 +3,7 @@ name: Deploy via AWS SAM
 
 on:
   push:
+    branches: [master]
 
 permissions:
   id-token: write
@@ -11,6 +12,7 @@ permissions:
 jobs:
   deploy:
     name: Deploy
+    if: github.ref == 'refs/heads/master' && vars.PIPELINE_SHALL_DEPLOY == 'true'
     runs-on: ubuntu-latest
     environment: prod
 
@@ -34,6 +36,5 @@ jobs:
         pip install -r src/newsletter_email/requirements.txt -t src/newsletter_email/dependencies/python
 
     - name: SAM Deploy
-      if: github.ref == 'refs/heads/master' && vars.PIPELINE_SHALL_DEPLOY == 'true'
       run: |
-        sam deploy
+        sam deploy --capabilities CAPABILITY_NAMED_IAM

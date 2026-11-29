@@ -14,9 +14,10 @@ with open("rssfeed_json/feedlist.json", "r") as feed_list_json_f:
 
 
 def main(event, context):
-    ses_client = boto3.client('ses')
+    local_test = is_local_test()
+    ses_client = None if local_test else boto3.client('ses')
     subscriptions = get_subscribers()
-    cutoff_days = os.environ['CUTOFF_DAYS'] if is_local_test() == False else 7
+    cutoff_days = os.environ['CUTOFF_DAYS'] if not local_test else 7
     cutoff_date = (datetime.now()-timedelta(days=int(cutoff_days))).date()
     logging.info(f"subscriptions:{subscriptions}")
 
@@ -37,7 +38,7 @@ def main(event, context):
         )
 
         logging.info(f"endpoint:{endpoint}, mail_body:{mail_body}")
-        if is_local_test() == False:
+        if not local_test:
             response = ses_client.send_email(
                 Source=os.environ['EMAIL_SENDER'],
                 Destination={
@@ -60,22 +61,21 @@ def main(event, context):
 
 
 def get_subscribers():
+    if is_local_test():
+        return [{'SubscriptionArn': '12345', 'Endpoint': 'johndoe@example.com'}]
+
     sns_client = boto3.client('sns')
-    if is_local_test() == False:
+    response = sns_client.list_subscriptions_by_topic(
+        TopicArn=os.environ['SNS_SUBSCRIBERS_ARN']
+    )
+    subscriptions = get_active_subscribers(response['Subscriptions'])
+    while "NextToken" in response:
         response = sns_client.list_subscriptions_by_topic(
-            TopicArn=os.environ['SNS_SUBSCRIBERS_ARN']
+            TopicArn=os.environ['SNS_SUBSCRIBERS_ARN'],
+            NextToken=response["NextToken"]
         )
-        subscriptions = get_active_subscribers(response['Subscriptions'])
-        while "NextToken" in response:
-            response = sns_client.list_subscriptions_by_topic(
-                TopicArn=os.environ['SNS_SUBSCRIBERS_ARN'],
-                NextToken=response["NextToken"]
-            )
-            subscriptions.extend(
-                get_active_subscribers(response['Subscriptions']))
-    else:
-        subscriptions = [{'SubscriptionArn': '12345',
-                          'Endpoint': 'johndoe@example.com'}]
+        subscriptions.extend(
+            get_active_subscribers(response['Subscriptions']))
     return subscriptions
 
 
@@ -89,7 +89,7 @@ def render_mail(**kwargs):
 
     return template.render(
         kwargs,
-        Region=boto3.session.Session().region_name
+        Region=boto3.session.Session().region_name or "us-east-1"
     )
 
 
