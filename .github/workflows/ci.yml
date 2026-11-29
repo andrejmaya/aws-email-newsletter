@@ -11,6 +11,8 @@ jobs:
   template:
     name: Template validation
     runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -19,7 +21,7 @@ jobs:
       - uses: aws-actions/setup-sam@v3
         with:
           use-installer: true
-      - run: sam validate --template-file template.yaml
+      - run: sam validate --region "$AWS_REGION" --template-file template.yaml
 
   tests:
     name: Unit tests
