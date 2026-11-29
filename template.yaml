@@ -6,6 +6,10 @@ Description: >
   Backend for subscribe email addresses for AWS Newsletter
 
 Parameters:
+  PythonRuntime:
+    Type: String
+    Default: python3.13
+    Description: Runtime for all Lambda functions and the dependency layer
   EmailSender:
     Default: 'noreply@stormfsi.de'
     Description: E-Mail Id from which the Mail will be send
@@ -31,13 +35,25 @@ Parameters:
     AllowedPattern: '^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$'
 
 Resources:
+  GitHubActionsOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      Tags:
+        - Key: application
+          Value: newsletter
+
   SubscribeWebsiteBucket:
     Type: 'AWS::S3::Bucket'
     Properties:
       BucketName: !Join [ "-", [ !Ref AWS::StackName, !Ref AWS::AccountId, !Ref AWS::Region] ]
-      WebsiteConfiguration:
-        ErrorDocument: 'index.html'
-        IndexDocument: 'index.html'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
 
   SubscribeWebsiteBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -54,7 +70,53 @@ Resources:
               - - 'arn:aws:s3:::'
                 - !Ref SubscribeWebsiteBucket
                 - /*
-            Principal: '*'
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${NewsletterWebsiteDistribution}'
+
+  NewsletterWebsiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-website-oac'
+        Description: CloudFront access to the private newsletter website bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  NewsletterWebsiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${AWS::StackName} newsletter website'
+        DefaultRootObject: subscribe.html
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: NewsletterWebsiteS3Origin
+            DomainName: !GetAtt SubscribeWebsiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt NewsletterWebsiteOriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: NewsletterWebsiteS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: none
+            Locations: []
 
   NewsletterSNSTopic:
     Type: AWS::SNS::Topic
@@ -86,7 +148,7 @@ Resources:
     Properties:
       CodeUri: src/website_uploader/
       Handler: app.lambda_handler
-      Runtime: python3.9
+      Runtime: !Ref PythonRuntime
       Timeout: 10
       Environment:
         Variables:
@@ -119,7 +181,7 @@ Resources:
     Properties:
       CodeUri: src/subscribe_backend/
       Handler: app.lambda_handler
-      Runtime: python3.9
+      Runtime: !Ref PythonRuntime
       Timeout: 10
       Environment:
         Variables:
@@ -161,7 +223,7 @@ Resources:
       Handler: newsletter.main
       Layers:
         - !Ref NewsletterEmailDepLayer
-      Runtime: python3.9
+      Runtime: !Ref PythonRuntime
       Timeout: 360
       Environment:
         Variables:
@@ -198,7 +260,7 @@ Resources:
           LayerName: newsletter-email-dependencies
           ContentUri: src/newsletter_email/dependencies/
           CompatibleRuntimes:
-            - python3.9
+            - !Ref PythonRuntime
           LicenseInfo: 'MIT'
           RetentionPolicy: Retain
 
@@ -260,7 +322,7 @@ Resources:
                 cfnresponse.send(event, context, responseStatus, responseData, "CustomResourcePhysicalID")
 
       Handler: "index.lambda_handler"
-      Runtime: python3.9
+      Runtime: !Ref PythonRuntime
       MemorySize: 128
       Timeout: 10
       Role: !GetAtt StackEventsHandlerFunctionRole.Arn
@@ -433,11 +495,65 @@ Resources:
             Resource:
               - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-*"
               - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:newsletter-email-*"
+          - Effect: Allow
+            Sid: CloudFrontCreate
+            Action:
+              - cloudfront:CreateDistribution
+              - cloudfront:CreateOriginAccessControl
+            Resource: "*"
+          - Effect: Allow
+            Sid: CloudFrontManage
+            Action:
+              - cloudfront:DeleteDistribution
+              - cloudfront:DeleteOriginAccessControl
+              - cloudfront:GetDistribution
+              - cloudfront:GetDistributionConfig
+              - cloudfront:GetOriginAccessControl
+              - cloudfront:ListTagsForResource
+              - cloudfront:TagResource
+              - cloudfront:UntagResource
+              - cloudfront:UpdateDistribution
+              - cloudfront:UpdateOriginAccessControl
+            Resource:
+              - !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*"
+              - !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*"
+
+  GitHubActionsDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-github-deploy-${AWS::Region}'
+      Description: GitHub Actions deployment role authenticated with OIDC
+      Path: /
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubActionsOIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:andrejmaya/aws-email-newsletter:environment:prod
+      ManagedPolicyArns:
+        - !Ref DeploymentPolicy
+      Tags:
+        - Key: application
+          Value: newsletter
 
 Outputs:
+  GitHubOIDCProviderArn:
+    Description: GitHub Actions OIDC provider ARN
+    Value: !Ref GitHubActionsOIDCProvider
+  GitHubActionsDeployRoleName:
+    Description: IAM role name for the GitHub Actions deployment workflow
+    Value: !Ref GitHubActionsDeployRole
+  GitHubActionsDeployRoleArn:
+    Description: IAM role ARN for the GitHub Actions deployment workflow
+    Value: !GetAtt GitHubActionsDeployRole.Arn
   WebsiteBucket:
-    Description: "Website URL of the bucket to host the subscription form"
-    Value: !Join ['', [!GetAtt SubscribeWebsiteBucket.WebsiteURL, '/subscribe.html']]
+    Description: URL of the subscription form served by CloudFront
+    Value: !Sub 'https://${NewsletterWebsiteDistribution.DomainName}/subscribe.html'
   DeploymentPolicy:
     Description: "Least priviledge IAM policy for your CICD deployment user"
     Value: !Ref DeploymentPolicy
